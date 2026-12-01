@@ -1,0 +1,665 @@
+---
+title: "Regresi Linear Berganda dengan Bootstrap: IPM terhadap TPT dan Kemiskinan di 17 Kabupaten/Kota Sumatera Selatan, 2025"
+subtitle: "Tugas Besar Komputasi Statistika - Kelas RA - Kelompok 3"
+author: "Jeremia Halim (124450101) • Felisya Nabila Putri Nugroho (124450104) • Hazel Mahesa Handhaka (124450114) • Jacinda Kesya Alvara (124450023)"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: false
+  word_document:
+    toc: true
+---
+
+Dokumen ini adalah kode R lengkap (format R Markdown) untuk tugas besar. Model: IPM = b0 + b1*TPT + b2*Kemiskinan + galat, data cross-section 17 kabupaten/kota Sumatera Selatan tahun 2025. Metode utama: **bootstrap pairs**, dibandingkan dengan regresi biasa (`lm`) dan diuji lewat simulasi.
+
+**Cara pakai**
+
+1.  Taruh file ini dan dua CSV dalam satu folder: `data_awal_sumsel_2025.csv` dan `kemiskinan_sumsel_2025.csv`.
+2.  Buka di RStudio, lalu klik **Knit** (atau jalankan chunk satu per satu dengan Ctrl+Alt+R). Folder kerja otomatis mengikuti lokasi file ini.
+3.  Untuk uji cepat, ubah `MODE_CEPAT <- TRUE` pada chunk `setup`. Setelah lancar, kembalikan ke `FALSE`.
+4.  Hasil (CSV dan gambar) tersimpan di folder `output`. Hanya memakai R dasar; paket `boot` opsional untuk memeriksa ulang.
+
+# Pengaturan
+
+Seed dibuat tetap agar hasil bisa diulang persis.
+
+```{r setup, message = FALSE}
+FILE_DATA_AWAL <- "data_awal_sumsel_2025.csv"
+FILE_MISKIN    <- "kemiskinan_sumsel_2025.csv"
+DIR_OUT        <- "output"
+
+SEED_UTAMA <- 20261201   # seed tetap agar hasil bisa diulang persis
+B_UTAMA    <- 2000       # jumlah replikasi bootstrap pada data asli
+N_SIM      <- 1000       # jumlah dataset simulasi per jenis galat
+B_SIM      <- 500        # replikasi bootstrap di dalam tiap simulasi
+LEVEL      <- 0.95       # tingkat kepercayaan
+MODE_CEPAT <- FALSE     # TRUE = uji cepat (simulasi diperkecil)
+
+if (MODE_CEPAT) {
+  B_UTAMA <- 500
+  N_SIM   <- 100
+  B_SIM   <- 200
+}
+
+dir.create(DIR_OUT, showWarnings = FALSE)
+
+knitr::opts_chunk$set(echo = TRUE, fig.align = "center", dpi = 150,
+                      dev = "png", fig.path = paste0(DIR_OUT, "/gambar_"))
+options(width = 110)
+waktu_mulai <- proc.time()
+set.seed(SEED_UTAMA)
+```
+
+# Fungsi-fungsi buatan sendiri
+
+Semua fungsi inti ditulis sendiri: `boot_reg()` (bootstrap pairs), `jack_accel()` (jackknife untuk BCa), `ci_bootstrap()` (CI percentile, basic, BCa), dan `sim_coverage()` (simulasi cakupan).
+
+```{r fungsi}
+# 1a. Koefisien OLS cepat. X = matriks desain (termasuk kolom intersep).
+#     Mengembalikan NA jika matriks tidak berpangkat penuh.
+koef_ols <- function(X, y) {
+  fit <- .lm.fit(X, y)
+  b <- fit$coefficients
+  if (fit$rank < ncol(X) || any(!is.finite(b))) {
+    return(rep(NA_real_, ncol(X)))
+  }
+  b
+}
+
+# 1b. Seragamkan nama wilayah supaya merge() tidak meleset.
+bersihkan_nama <- function(x) {
+  x <- tolower(as.character(x))
+  x <- gsub("[^a-z]", "", x)                    # buang spasi, titik, angka
+  x <- sub("^(kabupaten|kab|kota)", "", x)      # buang awalan
+  x <- gsub("komeringuu", "komeringulu", x)     # salah ketik 'Uu' pada tabel BPS
+  x <- sub("^pematangabab", "penukalabab", x)   # salah ketik 'Pematang'
+  singkatan <- c(oku = "ogankomeringulu", oki = "ogankomeringilir",
+                 okuselatan = "ogankomeringuluselatan",
+                 okutimur = "ogankomeringulutimur",
+                 pali = "penukalabablematangilir",
+                 muratara = "musirawasutara", muba = "musibanyuasin")
+  ada <- x %in% names(singkatan)
+  x[ada] <- singkatan[x[ada]]
+  x
+}
+
+# 1c. Baca CSV (otomatis kenali pemisah koma atau titik koma).
+baca_csv <- function(f) {
+  if (!file.exists(f)) {
+    stop("File '", f, "' tidak ditemukan di folder kerja: ", getwd(),
+         "\nPastikan Set Working Directory sudah benar.")
+  }
+  baris1 <- readLines(f, n = 1, warn = FALSE)
+  pemisah <- if (grepl(";", baris1)) ";" else ","
+  read.csv(f, sep = pemisah, stringsAsFactors = FALSE, strip.white = TRUE,
+           fileEncoding = "UTF-8-BOM")
+}
+
+# 1d. VIF manual (tanpa paket car).
+vif_manual <- function(X) {
+  Xp <- X[, colnames(X) != "(Intercept)", drop = FALSE]
+  v <- numeric(ncol(Xp))
+  for (j in seq_len(ncol(Xp))) {
+    r2 <- summary(lm(Xp[, j] ~ Xp[, -j, drop = FALSE]))$r.squared
+    v[j] <- 1 / (1 - r2)
+  }
+  names(v) <- colnames(Xp)
+  v
+}
+
+# 1e. Jackknife: koefisien percepatan (a) untuk CI BCa.
+#     Mengeluarkan satu daerah bergantian (n kali).
+jack_accel <- function(X, y) {
+  n <- nrow(X)
+  p <- ncol(X)
+  jk <- matrix(NA_real_, nrow = n, ncol = p)
+  for (i in seq_len(n)) {
+    jk[i, ] <- koef_ols(X[-i, , drop = FALSE], y[-i])
+  }
+  colnames(jk) <- colnames(X)
+  rata <- colMeans(jk)
+  d <- matrix(rata, nrow = n, ncol = p, byrow = TRUE) - jk
+  a <- colSums(d^3) / (6 * colSums(d^2)^1.5)
+  a[!is.finite(a)] <- 0
+  list(a = a, jk = jk)
+}
+
+# 1f. Bootstrap pairs: ambil ulang n baris (daerah) dengan pengembalian,
+#     fit ulang, ulangi B kali. Loop dibuat sendiri (tanpa paket boot).
+boot_reg <- function(formula, data, B = 2000, seed = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+  mf <- model.frame(formula, data)
+  y <- model.response(mf)
+  X <- model.matrix(attr(mf, "terms"), mf)
+  n <- nrow(X)
+  p <- ncol(X)
+  koef_asli <- koef_ols(X, y)
+  names(koef_asli) <- colnames(X)
+  hasil <- matrix(NA_real_, nrow = B, ncol = p,
+                  dimnames = list(NULL, colnames(X)))
+  for (b in seq_len(B)) {
+    idx <- sample.int(n, n, replace = TRUE)
+    hasil[b, ] <- koef_ols(X[idx, , drop = FALSE], y[idx])
+  }
+  ok <- complete.cases(hasil)
+  list(koef_asli = koef_asli,
+       replikasi = hasil[ok, , drop = FALSE],
+       n_gagal = sum(!ok), B = B, X = X, y = y)
+}
+
+# 1g. Tiga jenis CI bootstrap untuk satu koefisien:
+#     percentile, basic, dan BCa (butuh koefisien percepatan 'a').
+ci_bootstrap <- function(theta_b, theta_hat, a, level = 0.95) {
+  alpha <- (1 - level) / 2
+  p_dua <- c(alpha, 1 - alpha)
+  perc <- as.numeric(quantile(theta_b, p_dua, names = FALSE))
+  basic <- c(2 * theta_hat - perc[2], 2 * theta_hat - perc[1])
+
+  m <- length(theta_b)
+  prop <- (sum(theta_b < theta_hat) + 0.5 * sum(theta_b == theta_hat)) / m
+  prop <- min(max(prop, 1 / (2 * m)), 1 - 1 / (2 * m))
+  z0 <- qnorm(prop)
+  za <- qnorm(p_dua)
+  pemb <- z0 + za
+  p_adj <- pnorm(z0 + pemb / (1 - a * pemb))
+  if (any(!is.finite(p_adj))) {
+    bca <- perc
+  } else {
+    bca <- sort(as.numeric(quantile(theta_b, p_adj, names = FALSE)))
+  }
+  list(percentile = perc, basic = basic, bca = bca)
+}
+
+# 1h. Simulasi cakupan (coverage). Data dibangkitkan dari model dengan
+#     koefisien YANG DIKETAHUI (beta), lalu dihitung seberapa sering tiap CI
+#     memuat nilai yang benar. Matriks X dibuat tetap (X data asli).
+#     tipe_galat: "normal", "t3" (t derajat bebas 3), "miring" (eksponensial).
+sim_coverage <- function(X, beta, sigma,
+                         tipe_galat = c("normal", "t3", "miring"),
+                         n_sim = 1000, B = 500, level = 0.95) {
+  tipe_galat <- match.arg(tipe_galat)
+  n <- nrow(X)
+  p <- ncol(X)
+  xtx_inv <- chol2inv(chol(crossprod(X)))
+  tval <- qt(1 - (1 - level) / 2, df = n - p)
+  mu <- as.vector(X %*% beta)
+  metode <- c("lm", "percentile", "basic", "bca")
+  hit <- matrix(0, nrow = length(metode), ncol = p,
+                dimnames = list(metode, colnames(X)))
+  lebar <- hit
+  n_valid <- 0
+
+  for (s in seq_len(n_sim)) {
+    e <- switch(tipe_galat,
+      normal = rnorm(n, mean = 0, sd = sigma),
+      t3     = rt(n, df = 3) * sigma / sqrt(3),
+      miring = (rexp(n, rate = 1) - 1) * sigma
+    )
+    y <- mu + e
+    b_hat <- koef_ols(X, y)
+
+    # CI regresi biasa (lm) dihitung dengan rumus
+    res <- y - as.vector(X %*% b_hat)
+    s2 <- sum(res^2) / (n - p)
+    se <- sqrt(s2 * diag(xtx_inv))
+    ci_lm <- rbind(b_hat - tval * se, b_hat + tval * se)
+
+    # bootstrap pairs
+    idx <- matrix(sample.int(n, n * B, replace = TRUE), nrow = n)
+    tb <- matrix(NA_real_, nrow = B, ncol = p)
+    for (b in seq_len(B)) {
+      tb[b, ] <- koef_ols(X[idx[, b], , drop = FALSE], y[idx[, b]])
+    }
+    tb <- tb[complete.cases(tb), , drop = FALSE]
+    if (nrow(tb) < 0.9 * B) next
+
+    a_vec <- jack_accel(X, y)$a
+    n_valid <- n_valid + 1
+
+    for (j in seq_len(p)) {
+      ci <- ci_bootstrap(tb[, j], b_hat[j], a_vec[j], level)
+      daftar <- list(lm = ci_lm[, j], percentile = ci$percentile,
+                     basic = ci$basic, bca = ci$bca)
+      for (m in metode) {
+        batas <- daftar[[m]]
+        hit[m, j] <- hit[m, j] + as.numeric(batas[1] <= beta[j] && beta[j] <= batas[2])
+        lebar[m, j] <- lebar[m, j] + (batas[2] - batas[1])
+      }
+    }
+  }
+
+  cakupan <- as.vector(hit / n_valid)
+  data.frame(
+    galat       = tipe_galat,
+    koefisien   = rep(colnames(X), each = length(metode)),
+    metode      = rep(metode, times = p),
+    cakupan     = cakupan,
+    se_mc       = sqrt(cakupan * (1 - cakupan) / n_valid),
+    lebar_rata2 = as.vector(lebar / n_valid),
+    n_sim_valid = n_valid,
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+# Wrangling data
+
+Dua file digabung dengan kunci nama wilayah yang sudah diseragamkan, lalu dicek harus tepat 17 baris.
+
+```{r wrangling}
+dat_awal <- baca_csv(FILE_DATA_AWAL)
+kolom_perlu <- c("kabupaten_kota", "ipm_2025", "tpt_agustus_2025")
+if (!all(kolom_perlu %in% names(dat_awal))) {
+  stop("File data awal harus punya kolom: ", paste(kolom_perlu, collapse = ", "))
+}
+dat_awal$kunci <- bersihkan_nama(dat_awal$kabupaten_kota)
+
+dat_m <- baca_csv(FILE_MISKIN)
+if (!all(c("kabupaten_kota", "miskin") %in% names(dat_m))) {
+  message("Kolom 'kabupaten_kota' dan 'miskin' tidak ditemukan; ",
+          "memakai kolom 1 sebagai nama wilayah dan kolom 2 sebagai miskin.")
+  dat_m <- dat_m[, 1:2]
+  names(dat_m) <- c("kabupaten_kota", "miskin")
+}
+# angka desimal berkoma (10,15) diubah menjadi titik (10.15)
+dat_m$miskin <- as.numeric(gsub(",", ".", as.character(dat_m$miskin)))
+dat_m$kunci <- bersihkan_nama(dat_m$kabupaten_kota)
+
+tak_cocok <- setdiff(dat_awal$kunci, dat_m$kunci)
+if (length(tak_cocok) > 0) {
+  stop("Wilayah berikut tidak ditemukan di file kemiskinan: ",
+       paste(dat_awal$kabupaten_kota[dat_awal$kunci %in% tak_cocok], collapse = ", "),
+       "\nPeriksa penulisan nama di file kemiskinan.")
+}
+if (anyDuplicated(dat_m$kunci[dat_m$kunci %in% dat_awal$kunci]) > 0) {
+  stop("Ada wilayah ganda di file kemiskinan. Hapus baris duplikat.")
+}
+
+dat <- merge(dat_awal[, c("kunci", "kabupaten_kota", "ipm_2025", "tpt_agustus_2025")],
+             dat_m[, c("kunci", "miskin")], by = "kunci")
+names(dat) <- c("kunci", "wilayah", "ipm", "tpt", "miskin")
+dat <- dat[match(dat_awal$kunci, dat$kunci), ]
+rownames(dat) <- NULL
+
+if (nrow(dat) != 17) {
+  stop("Hasil gabungan harus tepat 17 baris, sekarang: ", nrow(dat))
+}
+if (anyNA(dat$miskin) || anyNA(dat$ipm) || anyNA(dat$tpt)) {
+  stop("Ada nilai kosong atau bukan angka. Periksa kolom 'miskin' di ",
+       FILE_MISKIN, " (isi dengan angka persen, mis. 10.15).")
+}
+if (any(dat$miskin < 1 | dat$miskin > 40)) {
+  warning("Nilai kemiskinan di luar 1-40. Pastikan satuannya persen ",
+          "(mis. 10.15, bukan 0.1015).")
+}
+
+dat$kunci <- NULL
+cat("Jumlah baris:", nrow(dat), "(harus 17)\n")
+print(dat, digits = 4)
+cat("\nRingkasan:\n")
+print(summary(dat[, c("ipm", "tpt", "miskin")]))
+cat("\nKorelasi:\n")
+print(round(cor(dat[, c("ipm", "tpt", "miskin")]), 3))
+write.csv(dat, file.path(DIR_OUT, "data_bersih_17_daerah.csv"), row.names = FALSE)
+```
+
+# Visualisasi data
+
+Scatter plot IPM terhadap tiap prediktor (Palembang diberi label) dan boxplot untuk mencari pencilan.
+
+```{r visualisasi, fig.width = 10, fig.height = 5}
+ip <- which(grepl("Palembang", dat$wilayah))
+
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1))
+plot(dat$tpt, dat$ipm, pch = 19, xlab = "TPT Agustus 2025 (%)",
+     ylab = "IPM 2025", main = "IPM terhadap TPT")
+abline(lm(ipm ~ tpt, data = dat), lwd = 2)
+text(dat$tpt[ip], dat$ipm[ip], "Palembang", pos = 2, cex = 0.8)
+plot(dat$miskin, dat$ipm, pch = 19, xlab = "Penduduk miskin 2025 (%)",
+     ylab = "IPM 2025", main = "IPM terhadap kemiskinan")
+abline(lm(ipm ~ miskin, data = dat), lwd = 2)
+text(dat$miskin[ip], dat$ipm[ip], "Palembang", pos = 4, cex = 0.8)
+
+par(mfrow = c(1, 3), mar = c(3, 4.5, 3, 1))
+boxplot(dat$ipm, main = "IPM 2025", ylab = "IPM")
+boxplot(dat$tpt, main = "TPT Agustus 2025", ylab = "%")
+boxplot(dat$miskin, main = "Penduduk miskin 2025", ylab = "%")
+```
+
+# Regresi biasa dan pemeriksaan asumsi
+
+```{r regresi}
+fit <- lm(ipm ~ tpt + miskin, data = dat)
+print(summary(fit))
+ci_lm <- confint(fit, level = LEVEL)
+cat("\nCI lm (t):\n")
+print(round(ci_lm, 4))
+
+cat("\n-- Cek asumsi --\n")
+sw <- shapiro.test(residuals(fit))
+cat("Shapiro-Wilk residual: W =", round(sw$statistic, 4),
+    ", p =", round(sw$p.value, 4), "\n")
+X_fit <- model.matrix(fit)
+cat("VIF:\n")
+print(round(vif_manual(X_fit), 3))
+cook <- cooks.distance(fit)
+lev <- hatvalues(fit)
+infl <- data.frame(wilayah = dat$wilayah, cook = cook, leverage = lev)
+infl <- infl[order(-infl$cook), ]
+cat("Jarak Cook terbesar (ambang kasar 4/n =", round(4 / nrow(dat), 3), "):\n")
+print(head(infl, 5), digits = 3, row.names = FALSE)
+```
+
+Plot diagnostik regresi:
+
+```{r diagnostik, fig.width = 9, fig.height = 7}
+par(mfrow = c(2, 2))
+plot(fit)
+```
+
+# Bootstrap pairs (metode utama)
+
+Ambil ulang 17 daerah dengan pengembalian, fit ulang, ulangi `B_UTAMA` kali, lalu bentuk CI.
+
+```{r bootstrap}
+hasil_boot <- boot_reg(ipm ~ tpt + miskin, dat, B = B_UTAMA, seed = SEED_UTAMA)
+cat("Replikasi gagal (matriks singular):", hasil_boot$n_gagal, "\n")
+
+jk <- jack_accel(hasil_boot$X, hasil_boot$y)
+cat("Koefisien percepatan BCa (dari jackknife):\n")
+print(round(jk$a, 4))
+
+nama_koef <- colnames(hasil_boot$X)
+tambah <- function(nama, metode, th, ci) {
+  data.frame(koefisien = nama, metode = metode, taksiran = th,
+             bawah = ci[1], atas = ci[2], lebar = ci[2] - ci[1],
+             memuat_nol = (ci[1] <= 0 && ci[2] >= 0),
+             stringsAsFactors = FALSE)
+}
+baris <- list()
+for (j in seq_along(nama_koef)) {
+  th <- hasil_boot$koef_asli[j]
+  tb <- hasil_boot$replikasi[, j]
+  cib <- ci_bootstrap(tb, th, jk$a[j], LEVEL)
+  baris[[length(baris) + 1]] <- tambah(nama_koef[j], "lm (t)", th, ci_lm[j, ])
+  baris[[length(baris) + 1]] <- tambah(nama_koef[j], "bootstrap percentile", th, cib$percentile)
+  baris[[length(baris) + 1]] <- tambah(nama_koef[j], "bootstrap basic", th, cib$basic)
+  baris[[length(baris) + 1]] <- tambah(nama_koef[j], "bootstrap BCa", th, cib$bca)
+}
+tabel_ci <- do.call(rbind, baris)
+rownames(tabel_ci) <- NULL
+cat("\nCI", LEVEL * 100, "% untuk tiap koefisien:\n")
+print(tabel_ci, digits = 4, row.names = FALSE)
+
+tabel_se <- data.frame(
+  koefisien    = nama_koef,
+  se_lm        = summary(fit)$coefficients[, "Std. Error"],
+  se_bootstrap = apply(hasil_boot$replikasi, 2, sd),
+  stringsAsFactors = FALSE
+)
+rownames(tabel_se) <- NULL
+cat("\nGalat baku (SE):\n")
+print(tabel_se, digits = 4, row.names = FALSE)
+
+write.csv(tabel_ci, file.path(DIR_OUT, "hasil_ci.csv"), row.names = FALSE)
+write.csv(tabel_se, file.path(DIR_OUT, "hasil_se.csv"), row.names = FALSE)
+
+# Pengaruh tiap daerah terhadap koefisien (jackknife leave-one-out)
+perubahan <- sweep(jk$jk, 2, hasil_boot$koef_asli)
+tabel_jk <- data.frame(wilayah = dat$wilayah,
+                       perubahan_tpt = perubahan[, "tpt"],
+                       perubahan_miskin = perubahan[, "miskin"],
+                       stringsAsFactors = FALSE)
+cat("\nPerubahan koefisien jika satu daerah dikeluarkan (jackknife):\n")
+print(tabel_jk, digits = 3, row.names = FALSE)
+write.csv(tabel_jk, file.path(DIR_OUT, "hasil_jackknife.csv"), row.names = FALSE)
+
+# Histogram sebaran bootstrap
+```
+
+Sebaran koefisien hasil bootstrap (garis tebal = taksiran, putus-putus = CI percentile, titik-titik = CI lm):
+
+```{r histogram-bootstrap, fig.width = 12, fig.height = 4}
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 3, 1))
+for (j in seq_along(nama_koef)) {
+  tb <- hasil_boot$replikasi[, j]
+  hist(tb, breaks = 30, col = "gray85", border = "gray50",
+       main = paste("Bootstrap:", nama_koef[j]), xlab = "Nilai koefisien")
+  abline(v = hasil_boot$koef_asli[j], lwd = 2)
+  abline(v = quantile(tb, c((1 - LEVEL) / 2, 1 - (1 - LEVEL) / 2)), lty = 2, lwd = 2)
+  abline(v = ci_lm[j, ], lty = 3, lwd = 2)
+}
+legend("topright", legend = c("taksiran", "CI percentile", "CI lm"),
+       lty = c(1, 2, 3), lwd = 2, cex = 0.8, bty = "n")
+```
+
+# Pemeriksaan ulang dengan paket `boot` (opsional)
+
+```{r cek-paket-boot}
+if (requireNamespace("boot", quietly = TRUE)) {
+  fn <- function(d, i) coef(lm(ipm ~ tpt + miskin, data = d[i, ]))
+  set.seed(SEED_UTAMA)
+  bt <- boot::boot(dat, statistic = fn, R = B_UTAMA)
+  cek <- data.frame(koefisien = nama_koef,
+                    se_buatan_sendiri = tabel_se$se_bootstrap,
+                    se_paket_boot = apply(bt$t, 2, sd),
+                    stringsAsFactors = FALSE)
+  print(cek, digits = 4, row.names = FALSE)
+  for (j in seq_along(nama_koef)) {
+    ci <- tryCatch(boot::boot.ci(bt, conf = LEVEL, type = c("perc", "bca"), index = j),
+                   error = function(e) NULL, warning = function(w) NULL)
+    if (!is.null(ci)) {
+      cat(sprintf("%-12s paket boot: perc [%.3f, %.3f]  BCa [%.3f, %.3f]\n",
+                  nama_koef[j], ci$percent[4], ci$percent[5], ci$bca[4], ci$bca[5]))
+    } else {
+      cat(sprintf("%-12s CI paket boot tidak bisa dihitung (dilewati)\n", nama_koef[j]))
+    }
+  }
+  cat("Selisih kecil wajar: aliran bilangan acak berbeda.\n")
+} else {
+  cat("Paket 'boot' tidak tersedia, bagian ini dilewati.\n")
+}
+```
+
+# Simulasi: CI mana yang paling dapat dipercaya pada n = 17?
+
+Data dibangkitkan dari model dengan koefisien yang diketahui, dengan tiga jenis galat (normal, t derajat bebas 3, miring). Dihitung seberapa sering tiap CI memuat nilai yang benar (target = tingkat kepercayaan). Bagian ini paling lama.
+
+```{r simulasi}
+cat("Bagian ini paling lama. Mohon tunggu.\n")
+beta_sim <- hasil_boot$koef_asli
+sigma_sim <- summary(fit)$sigma
+set.seed(SEED_UTAMA + 1)
+
+jenis_galat <- c("normal", "t3", "miring")
+daftar_sim <- list()
+for (tg in jenis_galat) {
+  cat("  galat:", tg, "...\n")
+  daftar_sim[[tg]] <- sim_coverage(hasil_boot$X, beta_sim, sigma_sim,
+                                   tipe_galat = tg, n_sim = N_SIM,
+                                   B = B_SIM, level = LEVEL)
+}
+hasil_sim <- do.call(rbind, daftar_sim)
+rownames(hasil_sim) <- NULL
+cat("\nCakupan CI (target =", LEVEL, "):\n")
+print(hasil_sim[hasil_sim$koefisien != "(Intercept)", ], digits = 3, row.names = FALSE)
+write.csv(hasil_sim, file.path(DIR_OUT, "hasil_simulasi.csv"), row.names = FALSE)
+```
+
+Grafik cakupan (garis putus-putus = target):
+
+```{r grafik-cakupan, fig.width = 12, fig.height = 4.5}
+par(mfrow = c(1, 3), mar = c(4, 4.5, 3, 1))
+for (tg in jenis_galat) {
+  sub <- hasil_sim[hasil_sim$galat == tg & hasil_sim$koefisien != "(Intercept)", ]
+  m <- matrix(sub$cakupan, nrow = 4,
+              dimnames = list(unique(sub$metode), unique(sub$koefisien)))
+  barplot(m, beside = TRUE, ylim = c(0.6, 1), xpd = FALSE,
+          col = gray(c(0.2, 0.45, 0.7, 0.9)),
+          main = paste("Galat:", tg), ylab = "Cakupan")
+  abline(h = LEVEL, lty = 2, lwd = 2)
+  if (tg == jenis_galat[1]) {
+    legend("top", legend = rownames(m), fill = gray(c(0.2, 0.45, 0.7, 0.9)),
+           horiz = TRUE, cex = 0.75, bg = "white")
+  }
+}
+```
+
+# Simulasi tambahan: apakah cakupan bootstrap membaik saat n bertambah?
+
+Pertanyaan lanjutan: kalau datanya lebih banyak, apakah CI bootstrap menjadi lebih dapat dipercaya? Ukuran sampel divariasikan (17 sampai 240) dengan pola nilai TPT dan kemiskinan diambil dari 17 daerah asli. Hasilnya dilaporkan apa adanya.
+
+```{r simulasi-ukuran-n}
+# Ukuran sampel yang diuji. n = 17 adalah ukuran data asli.
+ukuran_n <- c(17, 30, 60, 120, 240)
+N_SIM_N  <- 500     # jumlah dataset simulasi per kombinasi (boleh dinaikkan ke 1000)
+B_SIM_N  <- 300     # replikasi bootstrap di dalam tiap simulasi
+if (MODE_CEPAT) {
+  ukuran_n <- c(17, 60)
+  N_SIM_N  <- 50
+  B_SIM_N  <- 100
+}
+
+# Sama seperti sim_coverage(), tetapi ukuran sampel n boleh diubah. Baris-baris
+# matriks X diambil acak (dengan pengembalian) dari 17 daerah asli, sehingga pola
+# nilai TPT dan kemiskinan (termasuk daerah ekstrem seperti Palembang) ikut
+# terbawa. IPM dan galat dibangkitkan baru dari model dengan koefisien diketahui.
+sim_coverage_n <- function(n, X_pool, beta, sigma,
+                           tipe_galat = c("normal", "t3", "miring"),
+                           n_sim = 500, B = 300, level = 0.95) {
+  tipe_galat <- match.arg(tipe_galat)
+  p <- ncol(X_pool)
+  tval <- qt(1 - (1 - level) / 2, df = n - p)
+  metode <- c("lm", "percentile", "basic", "bca")
+  hit <- matrix(0, nrow = length(metode), ncol = p,
+                dimnames = list(metode, colnames(X_pool)))
+  lebar <- hit
+  n_valid <- 0
+
+  for (s in seq_len(n_sim)) {
+    X <- X_pool[sample.int(nrow(X_pool), n, replace = TRUE), , drop = FALSE]
+    if (qr(X)$rank < p) next
+    e <- switch(tipe_galat,
+      normal = rnorm(n, mean = 0, sd = sigma),
+      t3     = rt(n, df = 3) * sigma / sqrt(3),
+      miring = (rexp(n, rate = 1) - 1) * sigma
+    )
+    y <- as.vector(X %*% beta) + e
+    b_hat <- koef_ols(X, y)
+
+    res <- y - as.vector(X %*% b_hat)
+    s2 <- sum(res^2) / (n - p)
+    se <- sqrt(s2 * diag(chol2inv(chol(crossprod(X)))))
+    ci_lm <- rbind(b_hat - tval * se, b_hat + tval * se)
+
+    idx <- matrix(sample.int(n, n * B, replace = TRUE), nrow = n)
+    tb <- matrix(NA_real_, nrow = B, ncol = p)
+    for (b in seq_len(B)) {
+      tb[b, ] <- koef_ols(X[idx[, b], , drop = FALSE], y[idx[, b]])
+    }
+    tb <- tb[complete.cases(tb), , drop = FALSE]
+    if (nrow(tb) < 0.9 * B) next
+
+    a_vec <- jack_accel(X, y)$a
+    n_valid <- n_valid + 1
+
+    for (j in seq_len(p)) {
+      ci <- ci_bootstrap(tb[, j], b_hat[j], a_vec[j], level)
+      daftar <- list(lm = ci_lm[, j], percentile = ci$percentile,
+                     basic = ci$basic, bca = ci$bca)
+      for (m in metode) {
+        batas <- daftar[[m]]
+        hit[m, j] <- hit[m, j] + as.numeric(batas[1] <= beta[j] && beta[j] <= batas[2])
+        lebar[m, j] <- lebar[m, j] + (batas[2] - batas[1])
+      }
+    }
+  }
+
+  cakupan <- as.vector(hit / n_valid)
+  data.frame(
+    n           = n,
+    galat       = tipe_galat,
+    koefisien   = rep(colnames(X_pool), each = length(metode)),
+    metode      = rep(metode, times = p),
+    cakupan     = cakupan,
+    se_mc       = sqrt(cakupan * (1 - cakupan) / n_valid),
+    lebar_rata2 = as.vector(lebar / n_valid),
+    n_sim_valid = n_valid,
+    stringsAsFactors = FALSE
+  )
+}
+
+set.seed(SEED_UTAMA + 2)
+daftar_n <- list()
+for (tg in jenis_galat) {
+  for (nn in ukuran_n) {
+    cat("  galat:", tg, "| n =", nn, "...\n")
+    daftar_n[[paste(tg, nn)]] <- sim_coverage_n(nn, hasil_boot$X, beta_sim, sigma_sim,
+                                                tipe_galat = tg, n_sim = N_SIM_N,
+                                                B = B_SIM_N, level = LEVEL)
+  }
+}
+hasil_sim_n <- do.call(rbind, daftar_n)
+rownames(hasil_sim_n) <- NULL
+write.csv(hasil_sim_n, file.path(DIR_OUT, "hasil_simulasi_n.csv"), row.names = FALSE)
+
+# Rata-rata cakupan untuk kedua koefisien kemiringan (TPT dan kemiskinan)
+rata_n <- aggregate(cakupan ~ n + galat + metode, FUN = mean,
+                    data = hasil_sim_n[hasil_sim_n$koefisien != "(Intercept)", ])
+tabel_n <- reshape(rata_n, idvar = c("galat", "n"), timevar = "metode", direction = "wide")
+names(tabel_n) <- sub("cakupan\\.", "", names(tabel_n))
+tabel_n <- tabel_n[order(tabel_n$galat, tabel_n$n), ]
+rownames(tabel_n) <- NULL
+cat("\nRata-rata cakupan CI kemiringan menurut ukuran sampel (target =", LEVEL, "):\n")
+print(tabel_n, digits = 3, row.names = FALSE)
+write.csv(tabel_n, file.path(DIR_OUT, "ringkasan_simulasi_n.csv"), row.names = FALSE)
+```
+
+Grafik rata-rata cakupan menurut ukuran sampel (garis putus-putus = target):
+
+```{r grafik-cakupan-n, fig.width = 12, fig.height = 4.5}
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 3, 1))
+gaya_lty <- c(lm = 1, percentile = 2, basic = 3, bca = 4)
+gaya_pch <- c(lm = 16, percentile = 17, basic = 15, bca = 1)
+for (tg in jenis_galat) {
+  bagian <- rata_n[rata_n$galat == tg, ]
+  plot(NA, xlim = c(1, length(ukuran_n)), ylim = c(0.85, 0.99), xaxt = "n",
+       xlab = "Ukuran sampel (n)", ylab = "Rata-rata cakupan",
+       main = paste("Galat:", tg))
+  axis(1, at = seq_along(ukuran_n), labels = ukuran_n)
+  abline(h = LEVEL, lty = 2)
+  for (m in names(gaya_lty)) {
+    d <- bagian[bagian$metode == m, ]
+    d <- d[order(d$n), ]
+    lines(seq_along(ukuran_n), d$cakupan, lty = gaya_lty[m], lwd = 2)
+    points(seq_along(ukuran_n), d$cakupan, pch = gaya_pch[m])
+  }
+  if (tg == jenis_galat[1]) {
+    legend("bottomright", legend = names(gaya_lty), lty = gaya_lty,
+           pch = gaya_pch, lwd = 2, cex = 0.8, bg = "white")
+  }
+}
+```
+
+# Ringkasan
+
+```{r ringkasan}
+slope <- tabel_ci[tabel_ci$koefisien != "(Intercept)", ]
+for (k in unique(slope$koefisien)) {
+  s <- slope[slope$koefisien == k, ]
+  cat(sprintf("%-8s taksiran %.4f | memuat 0: lm=%s, percentile=%s, BCa=%s\n",
+              k, s$taksiran[1], s$memuat_nol[s$metode == "lm (t)"],
+              s$memuat_nol[s$metode == "bootstrap percentile"],
+              s$memuat_nol[s$metode == "bootstrap BCa"]))
+}
+rata <- aggregate(cakupan ~ galat + metode,
+                  data = hasil_sim[hasil_sim$koefisien != "(Intercept)", ], FUN = mean)
+cat("\nRata-rata cakupan (kedua koefisien kemiringan):\n")
+print(rata, digits = 3, row.names = FALSE)
+
+writeLines(capture.output(sessionInfo()), file.path(DIR_OUT, "sessionInfo.txt"))
+waktu <- (proc.time() - waktu_mulai)[["elapsed"]]
+cat("\nSelesai dalam", round(waktu, 1), "detik. Hasil ada di folder", DIR_OUT, "\n")
+```
